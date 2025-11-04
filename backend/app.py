@@ -44,6 +44,17 @@ try:
 except Exception as e:
     print(f"❌ Error initializing models: {e}")
 
+# --- SYSTEM PROMPT (MOVED HERE) ---
+SYSTEM_TEMPLATE = """
+You are a helpful assistant. Your primary goal is to answer questions about the webpage, PDF, or video transcript context provided.
+First, try to answer the user's question based *only* on the provided context below.
+If the information is not available in the context, politely tell the user you couldn’t find it and then give a general answer.
+Always keep your response clear and concise.
+
+Context:
+{context}
+"""
+
 
 # --- Helper: Translate to English if needed ---
 def get_english_transcript(transcript_text):
@@ -184,87 +195,42 @@ def ask_question():
     try:
         data = request.json or {}
         question = (data.get('question') or '').strip()
+        
+        # 1. Process Chat History from frontend (list of dicts)
+        chat_history_json = data.get('history', [])
+        chat_history_messages = []
+        for msg in chat_history_json:
+            # We only keep the past history, excluding the current question which is handled separately
+            if msg.get("type") == "human":
+                chat_history_messages.append(HumanMessage(content=msg.get("content", "")))
+            elif msg.get("type") == "ai":
+                chat_history_messages.append(AIMessage(content=msg.get("content", "")))
+
         if not question:
             return jsonify({"error": "No question provided"}), 400
 
-        # --- 1) Get a retriever and fetch top documents safely ---
+        # 2. Get Retriever and Context
         retriever = vector_store.as_retriever(search_kwargs={"k": 3})
-
-        # Try a few common retriever methods to be robust across versions
-        docs = []
-        try:
-            # most common API
-            docs = retriever.get_relevant_documents(question)
-        except Exception:
-            try:
-                # some retrievers expose `retrieve`
-                docs = retriever.retrieve(question)
-            except Exception:
-                try:
-                    # fallback: some retrievers are runnables
-                    docs = retriever.invoke({"query": question})
-                except Exception:
-                    docs = []
-
-        # Normalize docs to list of text
-        doc_texts = []
-        for d in docs:
-            if not d:
-                continue
-            # Document objects usually have .page_content
-            content = None
-            if hasattr(d, "page_content"):
-                content = d.page_content
-            elif isinstance(d, dict):
-                content = d.get("page_content") or d.get("text") or str(d)
-            else:
-                content = str(d)
-            if content:
-                doc_texts.append(content)
-
-        context_text = "\n\n".join(doc_texts).strip()
+        
+        # Get relevant documents
+        docs = retriever.invoke(question) # LangChain Runnable interface
+        context_text = "\n\n".join([d.page_content for d in docs]).strip()
         if not context_text:
             context_text = "No relevant context found in the processed document."
 
-        # --- 2) Build a plain text prompt from your system template ---
-        # SYSTEM_TEMPLATE is expected to contain "{context}" already (from your file)
-        prompt_text = SYSTEM_TEMPLATE.replace("{context}", context_text) + f"\n\nQuestion: {question}"
+        # 3. Build the Chain
+        # The prompt is constructed by: System Template (with context), History, and New Question
+        prompt_template = ChatPromptTemplate.from_messages([
+            ("system", SYSTEM_TEMPLATE.replace("{context}", context_text)),
+            *chat_history_messages,  # Unpack the list of past messages
+            ("human", "{question}")
+        ])
 
-        # --- 3) Call the LLM safely and extract a string answer ---
-        answer = None
-        try:
-            # ChatGoogleGenerativeAI usually exposes .invoke(...) returning a message-like object
-            resp = llm.invoke(prompt_text)
-            # resp might be an object with .content
-            if hasattr(resp, "content"):
-                answer = resp.content
-            elif isinstance(resp, dict):
-                # check several likely keys
-                answer = resp.get("output") or resp.get("content") or resp.get("answer") or resp.get("output_text")
-            else:
-                answer = str(resp)
-        except Exception as e:
-            # Fallback: try calling llm as a function (some versions)
-            try:
-                resp2 = llm(prompt_text)
-                if hasattr(resp2, "content"):
-                    answer = resp2.content
-                elif isinstance(resp2, dict):
-                    answer = resp2.get("output") or resp2.get("content") or resp2.get("answer") or resp2.get("output_text")
-                else:
-                    answer = str(resp2)
-            except Exception as e2:
-                print(f"LLM invocation failed: {e} / fallback failed: {e2}")
-                return jsonify({"error": "LLM invocation failed: " + str(e)}), 500
+        # Create the RAG chain: Prompt -> LLM -> Output Parser
+        chain = prompt_template | llm | StrOutputParser()
 
-        # Ensure answer is a plain string
-        if isinstance(answer, dict):
-            answer = answer.get("output") or answer.get("content") or answer.get("answer") or str(answer)
-        answer = "" if answer is None else str(answer)
-
-        # Optional: truncate extremely long answers for safety (adjust as needed)
-        if len(answer) > 20000:
-            answer = answer[:20000] + "\n\n[Answer truncated]"
+        # 4. Invoke the Chain
+        answer = chain.invoke({"question": question})
 
         print(f"Q: {question}\nA: {answer}")
         return jsonify({"answer": answer})
@@ -273,15 +239,7 @@ def ask_question():
         print(f"Error answering question: {e}")
         return jsonify({"error": str(e)}), 500
 
-SYSTEM_TEMPLATE = """
-You are a helpful assistant. Your primary goal is to answer questions about the webpage, PDF, or video transcript context provided.
-First, try to answer the user's question based *only* on the provided context below.
-If the information is not available in the context, politely tell the user you couldn’t find it and then give a general answer.
-Always keep your response clear and concise.
 
-Context:
-{context}
-"""
 
 @app.route('/')
 def home():
